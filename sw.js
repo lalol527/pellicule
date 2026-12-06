@@ -1,7 +1,7 @@
 // Pellicule : l'appli s'ouvre même sans réseau, les affiches déjà vues restent en cache.
-const SHELL = 'pellicule-shell-v1';
+const SHELL = 'pellicule-shell-v2';
 const IMGS = 'pellicule-img-v1';
-const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/apple-touch-icon.png', 'icons/favicon.png'];
+const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'apple-touch-icon.png', 'favicon.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
