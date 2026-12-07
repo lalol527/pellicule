@@ -29,7 +29,16 @@ const fmtDate = (iso, opts = { day: 'numeric', month: 'long', year: 'numeric' })
 const fmtRuntime = (min) => (!min ? '' : min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${pad(min % 60)}`);
 const nf = new Intl.NumberFormat('fr-FR');
 const ratingTxt = (v) => (v == null ? '' : String(v).replace('.', ','));
-const starsHTML = (v, cls = '') => `<span class="stars ${cls}" style="--v:${v || 0}" aria-label="${v ? ratingTxt(v) + ' sur 5' : 'Pas de note'}"></span>`;
+// Notes sur 10 (champ « note »). L'ancienne note sur 5 (« rating ») reste gardée telle quelle dans les données :
+// tant qu'un film n'a pas été renoté, on affiche son équivalent sur 10, arrondi.
+const noteOf = (f) => (f?.note ? f.note : f?.rating ? Math.max(1, f.rating * 2) : null);
+const needsRenote = (f) => f?.seen && f.rating && !f.note;
+const noteHTML = (v, cls = '') => (v ? `<span class="note10 ${cls}" aria-label="${ratingTxt(v)} sur 10"><b class="num">${ratingTxt(v)}</b><small>/10</small></span>` : '');
+// Notes de 1 à 10 par demi-point : le bouton « ,5 » transforme les boutons 1…9 en 1,5…9,5.
+const noteButtons = (cur, half = false) => Array.from({ length: 10 }, (_, i) => i + 1).map((n) => { const v = half ? n + 0.5 : n; const off = half && n === 10; return `<button type="button" role="radio" class="nb num" data-note="${v}" aria-checked="${cur === v}" aria-label="${ratingTxt(v)} sur 10" ${off ? 'disabled' : ''}>${off ? '10' : ratingTxt(v)}</button>`; }).join('');
+const halfBtn = (on) => `<button type="button" class="half-btn num" data-half aria-pressed="${!!on}" title="Ajouter un demi-point">,5<span class="hb-l"> · demi-point</span></button>`;
+const rateValHTML = (m) => (m.note ? `<b>${ratingTxt(m.note)}</b><small> /10</small>` : m.rating ? `<small>Ancienne note ${ratingTxt(m.rating)}/5 · choisis sur 10</small>` : '<small>Touche une note</small>');
+const fmtTotal =(min) => { if (!min) return '0 h'; const h = Math.floor(min / 60), m = min % 60; return h ? `${nf.format(h)} h${m ? ' ' + pad(m) : ''}` : `${m} min`; };
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 const ICON = {
   check: '<svg viewBox="0 0 24 24"><path d="M5 12.5 10 17 19 7"/></svg>',
@@ -159,6 +168,7 @@ function snapshot(d) {
     cast: (d.credits?.cast || []).slice(0, 8).map((c) => ({ id: c.id, name: c.name })),
     countries: (d.production_countries || []).map((c) => c.iso_3166_1),
     lang: d.original_language || '',
+    collection: d.belongs_to_collection ? { id: d.belongs_to_collection.id, name: d.belongs_to_collection.name } : null,
   };
 }
 
@@ -230,8 +240,8 @@ function cardHTML(m, { showRating = true, journal = false } = {}) {
   else badges += '<span></span>';
   if (mine?.seen && views(mine) > 1) badges += `<span class="badge num">×${views(mine)}</span>`;
   let foot = '';
-  if (showRating && mine?.seen && (mine.rating || mine.fav)) {
-    foot = `<div class="poster-foot">${mine.rating ? starsHTML(mine.rating) : '<span></span>'}${mine.fav ? `<span class="badge heart" style="background:none">${ICON.heart}</span>` : ''}</div>`;
+  if (showRating && mine?.seen && (noteOf(mine) || mine.fav)) {
+    foot = `<div class="poster-foot">${noteOf(mine) ? noteHTML(noteOf(mine)) : '<span></span>'}${mine.fav ? `<span class="badge heart" style="background:none">${ICON.heart}</span>` : ''}</div>`;
   }
   return `<a class="card" href="#film-${m.id}" aria-label="${esc(title)}${year ? ' (' + year + ')' : ''}">
     <div class="poster">${poster ? `<img src="${img(poster, 'w342')}" alt="" loading="lazy" decoding="async">` : `<div class="ph">${esc(title)}</div>`}
@@ -529,7 +539,8 @@ function renderSheet(d, mine) {
       ${castFull.length ? `<section><div class="section-head"><h3 class="h2">Casting</h3>${d ? `<button class="more" type="button" data-act="fullcredits">Casting et équipe complets (${(d.credits.cast?.length || 0) + (d.credits.crew?.length || 0)})</button>` : ''}</div>
         <div class="cast">${castFull.map((c) => personHTML(c, c.character)).join('')}</div>
         <div id="fullCredits"></div></section>` : ''}
-      ${d?.belongs_to_collection ? `<section id="saga"><div class="section-head"><h3 class="h2">${esc(d.belongs_to_collection.name)}</h3><span class="credit num" id="sagaCount" style="margin:0"></span></div>
+      ${d?.belongs_to_collection ? `<section id="saga" data-cid="${d.belongs_to_collection.id}"><div class="section-head"><h3 class="h2">${esc(d.belongs_to_collection.name)}</h3><span class="credit num" id="sagaCount" style="margin:0"></span></div>
+        <div id="sagaBtns"></div>
         <div class="rail" id="sagaRail">${Array.from({ length: 4 }, () => '<div class="card"><div class="poster skel"></div></div>').join('')}</div></section>` : ''}
       ${d ? galleryHTML(d) : ''}
       ${d ? numbersHTML(d) : ''}
@@ -674,15 +685,100 @@ function fullCreditsHTML(d) {
   </div>`;
 }
 
+/* ================= Sagas ================= */
+// Liste des films de chaque saga, gardée une semaine sur l'appareil (évite de redemander à TMDB).
+const SAGA_KEY = 'pellicule.sagas';
+const sagaCache = readJSON(SAGA_KEY, {});
+async function getSaga(cid) {
+  const hit = sagaCache[cid];
+  if (hit && Date.now() - hit.t < 7 * 864e5) return hit;
+  const c = await tmdb(`/collection/${cid}`);
+  const parts = (c.parts || [])
+    .filter((p) => p.release_date || p.poster_path) // écarte les projets fantômes sans date ni affiche
+    .sort((a, b) => (a.release_date || '9999').localeCompare(b.release_date || '9999'))
+    .map((p) => ({ id: p.id, title: p.title, original_title: p.original_title, release_date: p.release_date || '', poster_path: p.poster_path, backdrop_path: p.backdrop_path, vote_average: p.vote_average, original_language: p.original_language }));
+  const s = { id: c.id, name: c.name, parts, t: Date.now() };
+  sagaCache[cid] = s; writeJSON(SAGA_KEY, sagaCache);
+  return s;
+}
+const isReleased = (p) => p.release_date && p.release_date <= todayISO();
+// Fiche complète d'un film de la saga (durée, genres…), avec repli sur les infos de base si TMDB ne répond pas.
+async function partSnapshot(p, saga) {
+  try { return snapshot(await getMovie(p.id)); } catch {
+    return { id: p.id, title: p.title, originalTitle: p.original_title, year: (p.release_date || '').slice(0, 4), releaseDate: p.release_date, poster: p.poster_path, backdrop: p.backdrop_path, runtime: 0, genres: [], directors: [], cast: [], countries: [], lang: p.original_language || '', collection: { id: saga.id, name: saga.name } };
+  }
+}
+let sagaBusy = false;
+async function sagaAction(cid, kind, btns = []) {
+  if (sagaBusy) return; sagaBusy = true;
+  btns.forEach((b) => (b.disabled = true));
+  try {
+    const saga = await getSaga(cid);
+    const parts = saga.parts.filter(isReleased);
+    if (kind === 'seen') {
+      const todo = parts.filter((p) => !S.data.films[p.id]?.seen);
+      if (todo.length) toast(`Ajout de ${todo.length} film${todo.length > 1 ? 's' : ''} à ton journal…`);
+      for (const p of todo) {
+        const m = ensure(await partSnapshot(p, saga));
+        m.seen = true; m.watchlist = false; m.seenAt = Date.now();
+        // Vu « avant, sans date précise » : on ne connaît pas le jour.
+        if (!m.viewings.length && !m.extraViews) m.extraViews = 1;
+        m.updatedAt = Date.now();
+      }
+      save();
+      const toRate = parts.map((p) => p.id).filter((id) => !S.data.films[id]?.note);
+      refreshSagaUI(cid);
+      if (toRate.length) openRateQueue(toRate, { title: `Note la saga · ${saga.name}`, intro: 'Donne une note sur 10 à chaque film. « Passer » si tu ne t’en souviens plus.' });
+      else toast('Toute la saga est dans ton journal');
+    } else {
+      const todo = parts.filter((p) => !S.data.films[p.id]?.seen && !S.data.films[p.id]?.watchlist);
+      for (const p of todo) {
+        const m = ensure(await partSnapshot(p, saga));
+        m.watchlist = true; m.watchlistAt = Date.now(); m.updatedAt = Date.now();
+      }
+      save(); refreshSagaUI(cid);
+      toast(todo.length ? `${todo.length} film${todo.length > 1 ? 's' : ''} ajouté${todo.length > 1 ? 's' : ''} à ta liste À voir` : 'Tous les films non vus sont déjà dans ta liste');
+    }
+  } catch (e) { toast(e.message || 'Impossible de charger la saga', 'err'); }
+  finally { sagaBusy = false; btns.forEach((b) => b.isConnected && (b.disabled = false)); }
+}
+function refreshSagaUI(cid) {
+  const f = !$('#sheet').hidden && $('#sheetBody')._snap;
+  if (f) { renderActions(f); renderMine(f.id); if ($('#saga')?.dataset.cid == cid) loadSaga(cid, f.id); }
+  else if (['journal', 'avoir'].includes(S.view)) renderView({ view: S.view });
+}
+function sagaRailHTML(saga, currentId) {
+  return saga.parts.map((p, i) => {
+    const mine = S.data.films[p.id];
+    return cardHTML(mine ? { ...p, ...mine } : p).replace('<a class="card"', `<a class="card${mine?.seen ? '' : ' unseen'}"`)
+      .replace('<div class="card-title">', `<div class="card-title">${p.id === currentId ? '<span style="color:var(--accent)">● </span>' : ''}${i + 1}. `);
+  }).join('');
+}
+function sagaButtonsHTML(saga) {
+  const rel = saga.parts.filter(isReleased);
+  const seen = rel.filter((p) => S.data.films[p.id]?.seen).length;
+  const wlLeft = rel.filter((p) => !S.data.films[p.id]?.seen && !S.data.films[p.id]?.watchlist).length;
+  return `<div class="saga-btns">
+    <button class="btn sm ${seen === rel.length ? 'on' : ''}" type="button" data-saga="seen" data-cid="${saga.id}">${ICON.check}${seen === rel.length ? 'Toute la saga vue · noter' : 'J’ai vu toute la saga'}</button>
+    ${seen < rel.length ? `<button class="btn sm ${wlLeft ? '' : 'on'}" type="button" data-saga="wl" data-cid="${saga.id}">${ICON.bookmark}${wlLeft ? 'Tout mettre à voir' : 'Tout est dans ma liste'}</button>` : ''}
+  </div>`;
+}
+const sagaCountTxt = (saga) => { const rel = saga.parts.filter(isReleased); const n = rel.filter((p) => S.data.films[p.id]?.seen).length; return `${n}/${rel.length} vu${n > 1 ? 's' : ''}${saga.parts.length > rel.length ? ` · ${saga.parts.length - rel.length} à venir` : ''}`; };
+// Un seul écouteur pour tous les boutons de saga (fiche et journal).
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-saga]'); if (!b) return;
+  e.preventDefault();
+  sagaAction(+b.dataset.cid, b.dataset.saga, $$(`[data-saga][data-cid="${b.dataset.cid}"]`));
+});
+
 async function loadSaga(cid, currentId) {
   const rail = $('#sagaRail'); if (!rail) return;
   try {
-    const c = await tmdb(`/collection/${cid}`);
+    const saga = await getSaga(cid);
     if (!rail.isConnected) return;
-    const parts = (c.parts || []).sort((a, b) => (a.release_date || '9999').localeCompare(b.release_date || '9999'));
-    const seen = parts.filter((p) => S.data.films[p.id]?.seen).length;
-    $('#sagaCount').textContent = `${parts.length} films · tu en as vu ${seen}`;
-    rail.innerHTML = parts.map((p, i) => cardHTML(p).replace('<div class="card-title">', `<div class="card-title">${p.id === currentId ? '<span style="color:var(--accent)">● </span>' : ''}${i + 1}. `)).join('');
+    $('#sagaCount').textContent = sagaCountTxt(saga);
+    $('#sagaBtns').innerHTML = sagaButtonsHTML(saga);
+    rail.innerHTML = sagaRailHTML(saga, currentId);
   } catch { $('#saga')?.remove(); }
 }
 
@@ -734,7 +830,7 @@ function renderActions(f) {
     ${$('#trailer') ? `<button class="btn ghost" data-act="trailer">${ICON.play}Bande-annonce</button>` : ''}`;
 }
 function ensure(f) {
-  if (!S.data.films[f.id]) S.data.films[f.id] = { ...f, seen: false, watchlist: false, rating: null, fav: false, review: '', viewings: [], extraViews: 0, addedAt: Date.now(), updatedAt: Date.now() };
+  if (!S.data.films[f.id]) S.data.films[f.id] = { ...f, seen: false, watchlist: false, rating: null, note: null, fav: false, review: '', viewings: [], extraViews: 0, addedAt: Date.now(), updatedAt: Date.now() };
   delete S.data.deleted[f.id];
   return S.data.films[f.id];
 }
@@ -808,8 +904,8 @@ function renderMine(id) {
   slot.innerHTML = `<section class="mine" id="mine" aria-label="Mon journal pour ce film">
     <div class="mine-top">
       <div class="rate">
-        <div class="rate-input" id="rateInput" role="slider" tabindex="0" aria-label="Ma note" aria-valuemin="0" aria-valuemax="5" aria-valuenow="${m.rating || 0}" aria-valuetext="${m.rating ? ratingTxt(m.rating) + ' sur 5' : 'Pas de note'}">${starsHTML(m.rating)}</div>
-        <div class="rate-val num" id="rateVal">${m.rating ? `${ratingTxt(m.rating)}<small> /5</small>` : '<small>Touche les étoiles</small>'}</div>
+        <div class="rate-head"><span class="rate-lbl">Ma note</span><span class="rate-val num" id="rateVal"></span></div>
+        <div class="note-row"><div class="note-pick" id="notePick" role="radiogroup" aria-label="Ma note sur 10">${noteButtons(m.note, m.note % 1 !== 0)}</div>${halfBtn(m.note % 1 !== 0)}</div>
       </div>
       <button class="fav" id="favBtn" type="button" aria-pressed="${!!m.fav}" aria-label="Coup de cœur">${ICON.heart}</button>
       <div class="count-box"><b class="num">${views(m)}</b><span>visionnage${views(m) > 1 ? 's' : ''}<br>au total</span></div>
@@ -840,29 +936,26 @@ function bindMine(id) {
   const m = S.data.films[id];
   const f = $('#sheetBody')._snap;
   const touch = () => { m.updatedAt = Date.now(); save(); };
-  // Étoiles : toucher / glisser / clavier, par demi-étoile.
-  const ri = $('#rateInput');
-  const valFromX = (x) => { const r = ri.getBoundingClientRect(); return Math.min(5, Math.max(0.5, Math.ceil(((x - r.left) / r.width) * 10) / 2)); };
-  const show = (v) => { ri.querySelector('.stars').style.setProperty('--v', v || 0); };
-  const commit = (v) => {
-    m.rating = v; touch(); show(v);
-    ri.setAttribute('aria-valuenow', v || 0); ri.setAttribute('aria-valuetext', v ? ratingTxt(v) + ' sur 5' : 'Pas de note');
-    $('#rateVal').innerHTML = v ? `${ratingTxt(v)}<small> /5</small>` : '<small>Touche les étoiles</small>';
+  // Note sur 10 : un bouton par note ; retoucher la même note l'enlève.
+  const np = $('#notePick');
+  const showVal = () => { $('#rateVal').innerHTML = rateValHTML(m); };
+  showVal();
+  let half = !!m.note && m.note % 1 !== 0;
+  const hb = np.parentElement.querySelector('[data-half]');
+  const redraw = () => { np.innerHTML = noteButtons(m.note, half); hb.setAttribute('aria-pressed', half); showVal(); };
+  hb.onclick = () => {
+    half = !half;
+    // Si une note est déjà mise, le « ,5 » l'ajuste tout de suite (6 → 6,5 et inversement).
+    if (m.note) { const base = Math.floor(m.note); if (!(half && base >= 10)) { m.note = base + (half ? 0.5 : 0); touch(); toast(`Noté ${ratingTxt(m.note)} / 10`); } }
+    redraw();
   };
-  let dragging = false;
-  ri.addEventListener('pointerdown', (e) => { dragging = true; ri.setPointerCapture(e.pointerId); show(valFromX(e.clientX)); });
-  ri.addEventListener('pointermove', (e) => { if (dragging) show(valFromX(e.clientX)); else if (e.pointerType === 'mouse') show(valFromX(e.clientX)); });
-  ri.addEventListener('pointerup', (e) => {
-    if (!dragging) return; dragging = false;
-    const v = valFromX(e.clientX);
-    commit(m.rating === v ? null : v);
-    if (m.rating) toast(`Noté ${ratingTxt(m.rating)} / 5`);
-  });
-  ri.addEventListener('pointerleave', () => { if (!dragging) show(m.rating); });
-  ri.addEventListener('keydown', (e) => {
-    const step = { ArrowRight: 0.5, ArrowUp: 0.5, ArrowLeft: -0.5, ArrowDown: -0.5 }[e.key];
-    if (step) { e.preventDefault(); commit(Math.min(5, Math.max(0, (m.rating || 0) + step)) || null); }
-    if (e.key === 'Backspace' || e.key === 'Delete') commit(null);
+  np.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-note]'); if (!b) return;
+    const v = +b.dataset.note;
+    // Retoucher la note déjà choisie l'enlève (et l'ancienne note sur 5 avec, sinon elle reviendrait).
+    if (m.note === v) { m.note = null; m.rating = null; } else m.note = v;
+    touch(); redraw();
+    if (m.note) toast(`Noté ${ratingTxt(m.note)} / 10`);
   });
   $('#favBtn').onclick = (e) => { m.fav = !m.fav; touch(); e.currentTarget.setAttribute('aria-pressed', m.fav); toast(m.fav ? 'Coup de cœur ♥' : 'Coup de cœur retiré'); };
   // Avis : enregistrement automatique.
@@ -899,11 +992,71 @@ function bindMine(id) {
   };
 }
 
+/* ================= Noter à la suite (renotation sur 10, saga vue) ================= */
+const renoteIds = () => seenFilms().filter(needsRenote).sort((a, b) => (b.rating || 0) - (a.rating || 0) || a.title.localeCompare(b.title, 'fr')).map((f) => f.id);
+function openRateQueue(ids, { title = 'Renote tes films sur 10', intro = '' } = {}) {
+  ids = ids.filter((id) => S.data.films[id]);
+  if (!ids.length) return;
+  let rq = $('#rq');
+  if (!rq) {
+    rq = document.createElement('div');
+    rq.id = 'rq'; rq.className = 'rq'; rq.setAttribute('role', 'dialog'); rq.setAttribute('aria-modal', 'true'); rq.setAttribute('aria-labelledby', 'rqTitle');
+    document.body.appendChild(rq);
+  }
+  let i = 0, done = 0, half = false;
+  const close = () => {
+    rq.hidden = true; document.documentElement.style.overflow = $('#sheet').hidden ? '' : 'hidden';
+    if (done) toast(`${done} note${done > 1 ? 's' : ''} enregistrée${done > 1 ? 's' : ''}`);
+    if (['journal', 'stats'].includes(S.view) && $('#sheet').hidden) renderView({ view: S.view });
+    if (!$('#sheet').hidden) { const f = $('#sheetBody')._snap; if (f) renderMine(f.id); }
+  };
+  const step = () => {
+    while (i < ids.length && !S.data.films[ids[i]]) i++;
+    if (i >= ids.length) { close(); return; }
+    const f = S.data.films[ids[i]];
+    rq.innerHTML = `<div class="rq-card">
+      <div class="rq-top"><span class="eyebrow" id="rqTitle">${esc(title)}</span><span class="rq-count num">${i + 1} / ${ids.length}</span>
+        <button class="rq-x" type="button" data-rq="close" aria-label="Fermer">×</button></div>
+      <div class="rq-bar"><span style="width:${(i / ids.length) * 100}%"></span></div>
+      ${intro && i === 0 ? `<p class="rq-intro">${esc(intro)}</p>` : ''}
+      <div class="rq-film">${f.poster ? `<img src="${img(f.poster, 'w342')}" alt="">` : `<div class="ph">${esc(f.title)}</div>`}
+        <div><h2>${esc(f.title)}</h2><p class="num">${esc(f.year || '')}${f.runtime ? ' · ' + fmtRuntime(f.runtime) : ''}</p>
+        ${f.rating ? `<p class="rq-old">Ancienne note : <b class="num">${ratingTxt(f.rating)}/5</b></p>` : ''}
+        ${f.note ? `<p class="rq-old">Note actuelle : <b class="num">${ratingTxt(f.note)}/10</b></p>` : ''}</div></div>
+      <div class="note-row"><div class="note-pick big" role="radiogroup" aria-label="Note sur 10">${noteButtons(f.note, half)}</div>${halfBtn(half)}</div>
+      <div class="rq-foot"><button class="btn sm ghost" type="button" data-rq="skip">Passer</button><button class="btn sm" type="button" data-rq="close">Plus tard</button></div>
+    </div>`;
+    rq.querySelector('.nb')?.focus({ preventScroll: true });
+  };
+  rq.onclick = (e) => {
+    if (e.target.closest('[data-half]')) { half = !half; const f = S.data.films[ids[i]]; rq.querySelector('.note-pick').innerHTML = noteButtons(f?.note, half); e.target.closest('[data-half]').setAttribute('aria-pressed', half); return; }
+    const nb = e.target.closest('[data-note]');
+    if (nb) {
+      const f = S.data.films[ids[i]];
+      if (f) { f.note = +nb.dataset.note; f.updatedAt = Date.now(); save(); done++; }
+      i++; half = false; step(); return;
+    }
+    const a = e.target.closest('[data-rq]')?.dataset.rq;
+    if (a === 'skip') { i++; half = false; step(); }
+    else if (a === 'close' || e.target === rq) close();
+  };
+  rq.onkeydown = (e) => {
+    if (e.key === 'Escape') { e.stopPropagation(); close(); }
+    else if (e.key === ',' || e.key === '.') rq.querySelector('[data-half]')?.click();
+    else if (/^[0-9]$/.test(e.key)) { const n = e.key === '0' ? 10 : +e.key; rq.querySelector(`[data-note="${half && n < 10 ? n + 0.5 : n}"]`)?.click(); }
+  };
+  rq.hidden = false; document.documentElement.style.overflow = 'hidden';
+  step();
+}
+
 /* ================= Journal ================= */
 function viewJournal(v) {
   const all = seenFilms();
   const P = S.prefs;
   P.jf = P.jf || { genre: '', year: '', min: '', fav: false, text: '' };
+  if (P.jf.min && P.jf.min !== 'none' && ![10, 9, 8, 7, 5].includes(+P.jf.min)) P.jf.min = '';
+  if (!['grid', 'diary', 'sagas'].includes(P.journalMode)) P.journalMode = 'grid';
+  const toRenote = renoteIds().length;
   const genres = [...new Set(all.flatMap((f) => f.genres || []))].sort((a, b) => a.localeCompare(b, 'fr'));
   const years = [...new Set(all.flatMap((f) => (f.viewings || []).map((x) => (x.date || '').slice(0, 4))).filter(Boolean))].sort().reverse();
   const backupDays = S.data.meta.lastBackup ? Math.floor((Date.now() - S.data.meta.lastBackup) / 864e5) : null;
@@ -913,29 +1066,32 @@ function viewJournal(v) {
       <div class="seg" role="group" aria-label="Affichage">
         <button type="button" data-mode="grid" aria-pressed="${P.journalMode === 'grid'}">Affiches</button>
         <button type="button" data-mode="diary" aria-pressed="${P.journalMode === 'diary'}">Carnet</button>
+        <button type="button" data-mode="sagas" aria-pressed="${P.journalMode === 'sagas'}">Sagas</button>
       </div></div>
+    ${toRenote ? `<div class="banner"><span><b class="num">${toRenote}</b> film${toRenote > 1 ? 's' : ''} encore noté${toRenote > 1 ? 's' : ''} sur 5. ${toRenote > 1 ? 'Renote-les sur 10, un par un.' : 'Renote-le sur 10.'}</span><button class="btn sm primary" data-renote>Renoter</button></div>` : ''}
     ${needBackup ? `<div class="banner"><span>${backupDays == null ? 'Tu n’as encore jamais sauvegardé ton journal.' : `Dernière sauvegarde il y a ${backupDays} jours.`} Une copie dans Fichiers te protège si le téléphone est perdu.</span><button class="btn sm primary" data-export>Sauvegarder</button></div>` : ''}
     ${all.length ? `<div class="toolbar">
       <input class="input grow" id="jText" type="search" placeholder="Filtrer mon journal" value="${esc(P.jf.text)}" aria-label="Filtrer mon journal">
-      <select class="select" id="jSort" aria-label="Trier" ${P.journalMode === 'diary' ? 'hidden' : ''}>
+      <select class="select" id="jSort" aria-label="Trier" ${P.journalMode !== 'grid' ? 'hidden' : ''}>
         ${[['recent', 'Vus récemment'], ['rating', 'Mieux notés'], ['views', 'Plus revus'], ['title', 'Titre A → Z'], ['year', 'Année de sortie'], ['added', 'Ajoutés récemment']].map(([k, l]) => `<option value="${k}" ${P.journalSort === k ? 'selected' : ''}>${l}</option>`).join('')}
       </select>
       <select class="select" id="jGenre" aria-label="Genre"><option value="">Tous les genres</option>${genres.map((g) => `<option ${P.jf.genre === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
       <select class="select" id="jYear" aria-label="Année de visionnage"><option value="">Toutes les années</option>${years.map((y) => `<option ${P.jf.year === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
-      <select class="select" id="jMin" aria-label="Note minimale"><option value="">Toutes les notes</option>${[5, 4.5, 4, 3, 2].map((n) => `<option value="${n}" ${String(P.jf.min) === String(n) ? 'selected' : ''}>${n === 5 ? '5 étoiles' : ratingTxt(n) + ' et plus'}</option>`).join('')}<option value="none" ${P.jf.min === 'none' ? 'selected' : ''}>Pas encore notés</option></select>
+      <select class="select" id="jMin" aria-label="Note minimale"><option value="">Toutes les notes</option>${[10, 9, 8, 7, 5].map((n) => `<option value="${n}" ${String(P.jf.min) === String(n) ? 'selected' : ''}>${n === 10 ? '10 sur 10' : n + ' et plus'}</option>`).join('')}<option value="none" ${P.jf.min === 'none' ? 'selected' : ''}>Pas encore notés</option></select>
       <button type="button" class="chip" id="jFav" aria-pressed="${!!P.jf.fav}">${ICON.heart.replace('<svg', '<svg style="width:15px;height:15px"')}Coups de cœur</button>
     </div><div class="count-line num" id="jCount"></div><div id="jList"></div>`
     : `<div class="empty">${ICON.ticket}<h2 class="h2">Ton journal est vide</h2>
         <p>Cherche un film en haut, ouvre sa fiche et touche « J'ai vu ce film ». Il apparaîtra ici avec ta note, ton avis et tes séances.</p>
         <a class="btn primary" href="#decouvrir">Trouver un film</a></div>`}`;
   $$('[data-mode]', v).forEach((b) => (b.onclick = () => { P.journalMode = b.dataset.mode; savePrefs(); viewJournal(v); }));
+  const rb = $('[data-renote]', v); if (rb) rb.onclick = () => openRateQueue(renoteIds());
   if (!all.length) return;
   const draw = () => {
     let list = all.filter((f) => {
       if (P.jf.genre && !(f.genres || []).includes(P.jf.genre)) return false;
       if (P.jf.year && !(f.viewings || []).some((x) => (x.date || '').startsWith(P.jf.year))) return false;
-      if (P.jf.min === 'none' && f.rating) return false;
-      if (P.jf.min && P.jf.min !== 'none' && (f.rating || 0) < +P.jf.min) return false;
+      if (P.jf.min === 'none' && noteOf(f)) return false;
+      if (P.jf.min && P.jf.min !== 'none' && (noteOf(f) || 0) < +P.jf.min) return false;
       if (P.jf.fav && !f.fav) return false;
       if (P.jf.text) {
         const hay = [f.title, f.originalTitle, f.review, ...(f.directors || []).map((d) => d.name), ...(f.cast || []).map((c) => c.name)].join(' ').toLowerCase();
@@ -945,13 +1101,17 @@ function viewJournal(v) {
     });
     const out = $('#jList', v);
     const totalViews = list.reduce((s, f) => s + views(f), 0);
-    $('#jCount', v).textContent = `${list.length} film${list.length > 1 ? 's' : ''} · ${totalViews} visionnage${totalViews > 1 ? 's' : ''}`;
+    // Temps total : durée du film × nombre de fois où il a été vu (revus compris).
+    const totalMin = list.reduce((s, f) => s + (f.runtime || 0) * views(f), 0);
+    const noTime = list.filter((f) => !f.runtime).length;
+    $('#jCount', v).innerHTML = `${list.length} film${list.length > 1 ? 's' : ''} · ${totalViews} visionnage${totalViews > 1 ? 's' : ''} · <b class="total-time">${fmtTotal(totalMin)}</b> de cinéma${totalMin >= 1440 ? ` <span class="muted">(${nf.format(Math.round(totalMin / 144) / 10)} jours)</span>` : ''}${noTime ? ` <span class="muted">· durée inconnue pour ${noTime}</span>` : ''}`;
+    if (P.journalMode === 'sagas') { drawSagas(out, list); return; }
     if (!list.length) { out.innerHTML = `<div class="empty"><p>Aucun film ne correspond à ces filtres.</p><button class="btn sm" id="jReset">Tout afficher</button></div>`; $('#jReset', v).onclick = () => { P.jf = { genre: '', year: '', min: '', fav: false, text: '' }; savePrefs(); viewJournal(v); }; return; }
     if (P.journalMode === 'diary') { out.innerHTML = diaryHTML(list, P.jf.year); return; }
     const sorters = {
       recent: (a, b) => lastView(b).localeCompare(lastView(a)) || (b.seenAt || 0) - (a.seenAt || 0),
-      rating: (a, b) => (b.rating || 0) - (a.rating || 0) || lastView(b).localeCompare(lastView(a)),
-      views: (a, b) => views(b) - views(a) || (b.rating || 0) - (a.rating || 0),
+      rating: (a, b) => (noteOf(b) || 0) - (noteOf(a) || 0) || lastView(b).localeCompare(lastView(a)),
+      views: (a, b) => views(b) - views(a) || (noteOf(b) || 0) - (noteOf(a) || 0),
       title: (a, b) => a.title.localeCompare(b.title, 'fr'),
       year: (a, b) => (b.releaseDate || '').localeCompare(a.releaseDate || ''),
       added: (a, b) => (b.seenAt || b.addedAt || 0) - (a.seenAt || a.addedAt || 0),
@@ -966,6 +1126,63 @@ function viewJournal(v) {
   $('#jMin', v).onchange = (e) => { P.jf.min = e.target.value; upd(); };
   $('#jFav', v).onclick = (e) => { P.jf.fav = !P.jf.fav; e.currentTarget.setAttribute('aria-pressed', P.jf.fav); upd(); };
   draw();
+}
+// Vue « Sagas » du journal : les films vus regroupés par saga, avec les films qui manquent.
+let backfilling = false;
+async function backfillCollections() {
+  // Les films ajoutés avant cette version ne savent pas encore à quelle saga ils appartiennent : on le demande à TMDB, un par un.
+  if (backfilling || !S.key) return;
+  backfilling = true;
+  let changed = 0;
+  try {
+    for (const f of films().filter((x) => !('collection' in x))) {
+      try {
+        const d = await tmdb(`/movie/${f.id}`, {}, { ttl: 864e5 });
+        const m = S.data.films[f.id]; if (!m) continue;
+        m.collection = d.belongs_to_collection ? { id: d.belongs_to_collection.id, name: d.belongs_to_collection.name } : null;
+        if (!m.runtime && d.runtime) m.runtime = d.runtime;
+        changed++;
+        const p = $('#sagaProgress'); if (p) p.textContent = `Recherche des sagas dans ton journal… ${changed}`;
+      } catch (e) { if (e.code === 'offline' || e.code === 'badkey') break; }
+    }
+  } finally {
+    backfilling = false;
+    if (changed) { save({ local: true }); if (S.view === 'journal' && S.prefs.journalMode === 'sagas' && $('#sheet').hidden) renderView({ view: 'journal' }); }
+  }
+}
+function drawSagas(out, list) {
+  const missing = films().filter((x) => !('collection' in x)).length;
+  if (missing && S.key) backfillCollections();
+  const groups = new Map();
+  for (const f of list) if (f.collection) {
+    if (!groups.has(f.collection.id)) groups.set(f.collection.id, { ...f.collection, films: [] });
+    groups.get(f.collection.id).films.push(f);
+  }
+  const gs = [...groups.values()].sort((a, b) => b.films.length - a.films.length || a.name.localeCompare(b.name, 'fr'));
+  const progress = missing && S.key ? `<p class="credit" id="sagaProgress">Recherche des sagas dans ton journal…</p>` : '';
+  if (!gs.length) { out.innerHTML = progress || `<div class="empty"><p>Aucun film de ton journal ne fait partie d’une saga pour l’instant.</p></div>`; return; }
+  out.innerHTML = progress + gs.map((g) => {
+    const min = g.films.reduce((s, f) => s + (f.runtime || 0) * views(f), 0);
+    return `<section class="saga-group" data-sg="${g.id}">
+      <div class="section-head"><h3 class="h2">${esc(g.name)}</h3><span class="credit num" data-sgcount style="margin:0">${g.films.length} vu${g.films.length > 1 ? 's' : ''}${min ? ' · ' + fmtTotal(min) : ''}</span></div>
+      <div data-sgbtns></div>
+      <div class="rail" data-sgrail>${g.films.sort((a, b) => (a.releaseDate || '').localeCompare(b.releaseDate || '')).map((f) => cardHTML(f, { journal: true })).join('')}</div>
+    </section>`;
+  }).join('');
+  // Complète chaque saga avec les films pas encore vus (en grisé) et les boutons.
+  if (!S.key) return;
+  (async () => {
+    for (const g of gs) {
+      try {
+        const saga = await getSaga(g.id);
+        const sec = $(`[data-sg="${g.id}"]`, out); if (!sec) return;
+        const min = g.films.reduce((s, f) => s + (f.runtime || 0) * views(f), 0);
+        $('[data-sgcount]', sec).textContent = sagaCountTxt(saga) + (min ? ' · ' + fmtTotal(min) : '');
+        $('[data-sgbtns]', sec).innerHTML = sagaButtonsHTML(saga);
+        $('[data-sgrail]', sec).innerHTML = sagaRailHTML(saga);
+      } catch (e) { if (e.code === 'offline') return; }
+    }
+  })();
 }
 function diaryHTML(list, yearFilter) {
   // Une ligne par séance datée, groupée par mois.
@@ -988,11 +1205,11 @@ function diaryHTML(list, yearFilter) {
       html += `<a class="entry" href="#film-${f.id}"><div class="day num">${d}<small>${esc(wd)}</small></div>
         ${f.poster ? `<img src="${img(f.poster, 'w92')}" alt="" loading="lazy">` : '<div class="mini"></div>'}
         <div class="t"><b>${esc(f.title)}</b><span class="num">${esc(f.year)}${vw.where ? ' · ' + esc(vw.where) : ''}</span></div>
-        <div class="r">${rew ? `<span title="Revu">${ICON.replay.replace('<svg', '<svg style="width:15px;height:15px"')}</span>` : ''}${f.fav ? `<span class="h">${ICON.heart.replace('<svg', '<svg style="width:15px;height:15px;fill:currentColor"')}</span>` : ''}${f.rating ? starsHTML(f.rating) : ''}</div></a>`;
+        <div class="r">${rew ? `<span title="Revu">${ICON.replay.replace('<svg', '<svg style="width:15px;height:15px"')}</span>` : ''}${f.fav ? `<span class="h">${ICON.heart.replace('<svg', '<svg style="width:15px;height:15px;fill:currentColor"')}</span>` : ''}${noteHTML(noteOf(f))}</div></a>`;
     }
     html += '</section>';
   }
-  if (undated.length && !yearFilter) html += `<section class="month"><h3>Sans date<span class="num">${undated.length} film${undated.length > 1 ? 's' : ''}</span></h3>${undated.map((f) => `<a class="entry" href="#film-${f.id}"><div class="day">–</div>${f.poster ? `<img src="${img(f.poster, 'w92')}" alt="" loading="lazy">` : '<div class="mini"></div>'}<div class="t"><b>${esc(f.title)}</b><span>${esc(f.year)}</span></div><div class="r">${f.rating ? starsHTML(f.rating) : ''}</div></a>`).join('')}</section>`;
+  if (undated.length && !yearFilter) html += `<section class="month"><h3>Sans date<span class="num">${undated.length} film${undated.length > 1 ? 's' : ''}</span></h3>${undated.map((f) => `<a class="entry" href="#film-${f.id}"><div class="day">–</div>${f.poster ? `<img src="${img(f.poster, 'w92')}" alt="" loading="lazy">` : '<div class="mini"></div>'}<div class="t"><b>${esc(f.title)}</b><span>${esc(f.year)}</span></div><div class="r">${noteHTML(noteOf(f))}</div></a>`).join('')}</section>`;
   return html + '</div>';
 }
 
@@ -1039,8 +1256,8 @@ function viewStats(v) {
   const filmsN = scope.length;
   const viewsN = scope.reduce((s, x) => s + x.n, 0);
   const minutes = scope.reduce((s, x) => s + (x.f.runtime || 0) * x.n, 0);
-  const rated = scope.filter((x) => x.f.rating);
-  const avg = rated.length ? rated.reduce((s, x) => s + x.f.rating, 0) / rated.length : null;
+  const rated = scope.filter((x) => noteOf(x.f));
+  const avg = rated.length ? rated.reduce((s, x) => s + noteOf(x.f), 0) / rated.length : null;
   const count = (arr) => { const m = new Map(); arr.forEach((k) => k && m.set(k, (m.get(k) || 0) + 1)); return [...m].sort((a, b) => b[1] - a[1]); };
   const hbars = (rows, max = 8) => { rows = rows.slice(0, max); const top = rows[0]?.[1] || 1; return rows.length ? `<div class="hbars">${rows.map(([k, n]) => `<div class="hbar"><span title="${esc(k)}">${esc(k)}</span><div class="track"><div class="fill" style="width:${(n / top) * 100}%"></div></div><span class="n">${n}</span></div>`).join('')}</div>` : '<p class="credit">Pas assez de données.</p>'; };
   const cols = (rows) => { const top = Math.max(1, ...rows.map((r) => r[1])); return `<div class="cols">${rows.map(([l, n]) => `<div class="col"><span class="v">${n || ''}</span><div class="bar-wrap"><div class="bar ${n ? '' : 'zero'}" style="height:${(n / top) * 100}%"></div></div><span class="l">${esc(l)}</span></div>`).join('')}</div>`; };
@@ -1054,17 +1271,17 @@ function viewStats(v) {
     const ys = [...years].reverse(); const c = new Map(ys.map((y) => [y, 0])); dated.forEach((d) => c.set(d.slice(0, 4), (c.get(d.slice(0, 4)) || 0) + 1));
     rhythm = ys.length ? cols([...c].slice(-12)) : '<p class="credit">Ajoute des dates à tes séances pour voir ton rythme.</p>';
   }
-  const dist = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5].map((r) => [ratingTxt(r), rated.filter((x) => x.f.rating === r).length]);
+  const dist = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((r) => [String(r), rated.filter((x) => Math.floor(noteOf(x.f)) === r).length]);
   const decades = count(scope.map((x) => (x.f.year ? x.f.year.slice(0, 3) + '0s' : ''))).sort((a, b) => a[0].localeCompare(b[0])).map(([k, n]) => [k.replace('0s', '0'), n]);
   const hours = Math.floor(minutes / 60);
-  const bestRated = rated.sort((a, b) => b.f.rating - a.f.rating || views(b.f) - views(a.f)).slice(0, 10).map((x) => x.f);
+  const bestRated = rated.sort((a, b) => noteOf(b.f) - noteOf(a.f) || views(b.f) - views(a.f)).slice(0, 10).map((x) => x.f);
   const mostSeen = [...scope].sort((a, b) => b.n - a.n).filter((x) => x.n > 1).slice(0, 10).map((x) => x.f);
   body.innerHTML = `
     <div class="kpis">
       <div class="kpi"><b>${nf.format(filmsN)}</b><span>film${filmsN > 1 ? 's' : ''} vu${filmsN > 1 ? 's' : ''}</span></div>
       <div class="kpi"><b>${nf.format(hours)}<small style="font-size:.5em"> h</small></b><span>devant l’écran${minutes ? ` · ${nf.format(Math.round(minutes / 60 / 24 * 10) / 10)} jours` : ''}</span></div>
       <div class="kpi"><b>${nf.format(viewsN)}</b><span>visionnage${viewsN > 1 ? 's' : ''}${viewsN > filmsN ? ` · ${viewsN - filmsN} revus` : ''}</span></div>
-      <div class="kpi"><b>${avg ? ratingTxt(Math.round(avg * 10) / 10) : '–'}</b><span>note moyenne sur 5${rated.length ? ` · ${rated.length} notés` : ''}</span></div>
+      <div class="kpi"><b>${avg ? ratingTxt(Math.round(avg * 10) / 10) : '–'}</b><span>note moyenne sur 10${rated.length ? ` · ${rated.length} notés` : ''}</span></div>
     </div>
     <div class="panels">
       <div class="panel wide"><h3>${Y ? `Séances en ${Y}, mois par mois` : 'Séances par année'}</h3>${rhythm}</div>
@@ -1365,5 +1582,13 @@ setInterval(() => { const el = $('#syncStatus'); if (el && Sync.token && Sync.st
 window.addEventListener('hashchange', route);
 window.route = route;
 route();
-if (Sync.token) { lastWake = Date.now(); syncNow({ quiet: true }).catch(() => {}); }
+// À l'ouverture : les films encore notés sur 5 s'affichent un par un pour être renotés sur 10
+// (après la synchro, pour ne pas redemander une note déjà donnée sur un autre appareil).
+const askRenote = () => {
+  const ids = renoteIds();
+  if (!ids.length || !$('#sheet').hidden || ($('#rq') && !$('#rq').hidden)) return;
+  openRateQueue(ids, { title: 'Nouveau : les notes passent sur 10', intro: `${ids.length} film${ids.length > 1 ? 's' : ''} à renoter. Ton ancienne note sur 5 est rappelée pour t’aider. « Plus tard » pour reprendre depuis ton journal.` });
+};
+if (Sync.token) { lastWake = Date.now(); syncNow({ quiet: true }).catch(() => {}).finally(() => setTimeout(askRenote, 400)); }
+else setTimeout(askRenote, 400);
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

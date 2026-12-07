@@ -1,5 +1,5 @@
 // Pellicule : l'appli s'ouvre même sans réseau, les affiches déjà vues restent en cache.
-const SHELL = 'pellicule-shell-v2';
+const SHELL = 'pellicule-shell-v3';
 const IMGS = 'pellicule-img-v1';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'apple-touch-icon.png', 'favicon.png'];
 
