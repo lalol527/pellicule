@@ -63,12 +63,12 @@ body::before {
   z-index: 30; background: var(--bg);
 }
 .topbar {
-  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 20;
+  /* Collé tout en haut ; la marge intérieure laisse la place à l'heure et à la batterie de l'iPhone (une seule fois). */
+  position: sticky; top: 0; z-index: 20;
   background: color-mix(in srgb, var(--bg) 88%, transparent);
   backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--line);
   padding-top: env(safe-area-inset-top, 0px);
-  margin-top: calc(-1 * env(safe-area-inset-top, 0px));
 }
 .topbar-in {
   max-width: 1320px; margin: 0 auto; height: var(--top);

@@ -1,10 +1,10 @@
 // Pellicule : l'appli s'ouvre même sans réseau, les affiches déjà vues restent en cache.
-const SHELL = 'pellicule-shell-v3';
+const SHELL = 'pellicule-shell-v4';
 const IMGS = 'pellicule-img-v1';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'apple-touch-icon.png', 'favicon.png'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== SHELL && k !== IMGS).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
@@ -19,7 +19,8 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
   // Appli : réseau d'abord (pour recevoir les mises à jour), cache si hors ligne.
   if (url.origin === location.origin) {
-    e.respondWith(fetch(e.request).then((r) => {
+    // « no-cache » : on redemande toujours au site s'il y a du neuf (sinon le navigateur garde l'ancienne version 10 min).
+    e.respondWith(fetch(url.href, { cache: 'no-cache' }).then((r) => {
       if (r.ok) { const copy = r.clone(); caches.open(SHELL).then((c) => c.put(e.request, copy)); }
       return r;
     }).catch(() => caches.match(e.request, { ignoreSearch: true }).then((r) => r || caches.match('index.html'))));
