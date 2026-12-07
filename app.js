@@ -198,6 +198,7 @@ function parseHash() {
   if ((m = h.match(/^motcle-(\d+)$/))) return { view: 'motcle', id: +m[1] };
   if ((m = h.match(/^liste-([a-z-]+)$/))) return { view: 'liste', id: m[1] };
   if (h === 'recherche') return { view: 'recherche' };
+  if (h === 'pour-toi') return { view: 'pourtoi' };
   return { view: TABS.includes(h) ? h : 'decouvrir' };
 }
 let lastViewKey = null;
@@ -215,14 +216,14 @@ function route() {
 function renderView(r) {
   lastViewKey = r.view + (r.id || '');
   S.view = r.view;
-  const tab = ['personne', 'genre', 'liste', 'recherche'].includes(r.view) ? 'decouvrir' : r.view;
+  const tab = ['personne', 'genre', 'liste', 'recherche', 'pourtoi', 'motcle'].includes(r.view) ? 'decouvrir' : r.view;
   $$('[data-tab]').forEach((a) => (a.dataset.tab === tab ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
   const v = $('#view');
   v.innerHTML = '';
   window.scrollTo(0, 0);
   ({
     decouvrir: viewDiscover, recherche: viewSearch, journal: viewJournal, avoir: viewWatchlist,
-    stats: viewStats, reglages: viewSettings, personne: viewPerson, genre: viewGenre, liste: viewList, motcle: viewKeyword,
+    stats: viewStats, reglages: viewSettings, personne: viewPerson, genre: viewGenre, liste: viewList, motcle: viewKeyword, pourtoi: viewForYou,
   }[r.view] || viewDiscover)(v, r.id);
 }
 const go = (hash) => { if (location.hash.slice(1) === hash) route(); else location.hash = hash; };
@@ -313,6 +314,7 @@ async function viewDiscover(v) {
   if (!S.key) { v.innerHTML = setupHTML() + journalTeaser(); return; }
   v.innerHTML = `<div id="heroSlot"><div class="hero skel" style="min-height:340px"></div></div>
     <div class="section"><div class="chips" id="genreChips"></div></div>
+    ${recSeeds().some((x) => x.w > 0) ? railShell('Recommandé pour toi', 'recs', '#pour-toi') : ''}
     ${wlFilms().length ? railShell('Dans ta liste à voir', 'wl', '#avoir') : ''}
     ${railShell('Tendances de la semaine', 'trending', '#liste-tendances')}
     ${railShell(S.prefs.region === 'US' ? 'En salle aux États-Unis' : 'En salle en France', 'now', '#liste-en-salle')}
@@ -320,6 +322,7 @@ async function viewDiscover(v) {
     ${railShell('Les mieux notés de tous les temps', 'top', '#liste-mieux-notes')}
     ${railShell('Bientôt au cinéma', 'upcoming', '#liste-bientot')}`;
   if (wlFilms().length) $('[data-rail="wl"]', v).innerHTML = wlFilms().sort((a, b) => (b.watchlistAt || 0) - (a.watchlistAt || 0)).slice(0, 20).map((f) => cardHTML(f)).join('');
+  fillRecs(v);
   getGenres().then((g) => {
     const el = $('#genreChips', v); if (!el) return;
     el.innerHTML = g.map((x) => `<a class="chip" href="#genre-${x.id}">${esc(x.name)}</a>`).join('');
@@ -357,6 +360,93 @@ function journalTeaser() {
   if (!s.length) return '';
   return `<section class="section"><div class="section-head"><h2 class="h2">Derniers films vus</h2><a class="more" href="#journal">Mon journal</a></div>
     <div class="rail">${s.sort((a, b) => lastView(b).localeCompare(lastView(a))).slice(0, 20).map((f) => cardHTML(f)).join('')}</div></section>`;
+}
+
+/* ================= Recommandé pour toi ================= */
+// Mélange les recommandations TMDB de tes films préférés et de ta liste À voir, pondérées par tes notes.
+// Les films mal notés comptent « contre » : ce qui leur ressemble descend dans la liste.
+let recCache = null;
+function recSeeds() {
+  const seen = seenFilms();
+  const pos = [], neg = [];
+  const recent = [...seen].sort((a, b) => lastView(b).localeCompare(lastView(a)) || (b.seenAt || 0) - (a.seenAt || 0));
+  recent.forEach((f, i) => {
+    const n = noteOf(f);
+    const fresh = i < 15 ? 0.5 : 0; // un petit plus pour ce que tu as vu récemment
+    if (n >= 7) pos.push({ f, w: n - 6 + (f.fav ? 2 : 0) + fresh, why: 'liked' });
+    else if (!n && f.fav) pos.push({ f, w: 3, why: 'liked' });
+    else if (n && n <= 4.5) neg.push({ f, w: -(5.5 - n), why: 'disliked' });
+  });
+  pos.sort((a, b) => b.w - a.w);
+  // Un seul film par saga comme point de départ, sinon une saga écrase tout le reste.
+  const oneSaga = (arr, n) => { const used = new Set(), out = []; for (const x of arr) { const c = x.f.collection?.id; if (c && used.has(c)) continue; if (c) used.add(c); out.push(x); if (out.length >= n) break; } return out; };
+  const wl = oneSaga(wlFilms().sort((a, b) => (b.watchlistAt || 0) - (a.watchlistAt || 0)).map((f) => ({ f, w: 1.5, why: 'wl' })), 4);
+  return [...oneSaga(pos, 10), ...wl, ...neg.slice(0, 3)];
+}
+async function getRecommendations() {
+  const seeds = recSeeds();
+  const sig = seeds.map((s) => s.f.id + ':' + s.w).join(',') + '|' + Object.keys(S.data.films).length;
+  if (recCache && recCache.sig === sig) return recCache.list;
+  // Goûts par genre : moyenne de tes notes dans chaque genre, comparée à ta moyenne générale.
+  const rated = seenFilms().filter((f) => noteOf(f));
+  const mean = rated.length ? rated.reduce((s, f) => s + noteOf(f), 0) / rated.length : 6;
+  const gsum = new Map();
+  rated.forEach((f) => (f.genres || []).forEach((g) => { const x = gsum.get(g) || [0, 0]; x[0] += noteOf(f) - mean; x[1]++; gsum.set(g, x); }));
+  let gnames = new Map();
+  try { gnames = new Map((await getGenres()).map((g) => [g.id, g.name])); } catch {}
+  const known = new Set(Object.keys(S.data.films).map(Number));
+  const cand = new Map();
+  const results = await Promise.all(seeds.map((s) => tmdb(`/movie/${s.f.id}/recommendations`, {}, { ttl: 864e5 }).then((r) => [s, r.results || []]).catch(() => [s, []])));
+  for (const [s, list] of results) {
+    list.forEach((m, pos) => {
+      if (known.has(m.id) || !m.poster_path || m.adult) return;
+      const part = s.w * (1 - pos / 30);
+      const c = cand.get(m.id) || { m, score: 0, best: null, bestPart: 0, hits: 0 };
+      c.score += part;
+      if (part > 0) { c.hits++; if (part > c.bestPart) { c.bestPart = part; c.best = s; } }
+      cand.set(m.id, c);
+    });
+  }
+  const ranked = [...cand.values()].filter((c) => c.score > 0 && c.best).map((c) => {
+    const m = c.m;
+    // Bonus si plusieurs de tes films mènent au même, si tes genres préférés y sont, et s'il est bien noté.
+    let g = 0; (m.genre_ids || []).forEach((id) => { const x = gsum.get(gnames.get(id)); if (x && x[1] >= 2) g += x[0] / x[1]; });
+    const quality = m.vote_count > 200 ? (m.vote_average - 6.5) * 0.3 : -0.3;
+    return { m, score: c.score * (1 + 0.25 * (c.hits - 1)) + g * 0.6 + quality, best: c.best };
+  }).sort((a, b) => b.score - a.score);
+  // Variété : chaque nouvelle proposition venant du même film de départ compte un peu moins.
+  const list = [], per = new Map();
+  while (ranked.length && list.length < 60) {
+    let bi = 0, bv = -Infinity;
+    ranked.forEach((r, i) => { const v = r.score * Math.pow(0.7, per.get(r.best.f.id) || 0); if (v > bv) { bv = v; bi = i; } });
+    const r = ranked.splice(bi, 1)[0];
+    per.set(r.best.f.id, (per.get(r.best.f.id) || 0) + 1);
+    list.push(r);
+  }
+  recCache = { sig, list };
+  return list;
+}
+const recWhy = (r) => (r.best.why === 'wl' ? `Proche de ${r.best.f.title} (à voir)` : `Tu as aimé ${r.best.f.title}`);
+const recCardHTML = (r) => cardHTML(r.m).replace(/<div class="card-meta num">[\s\S]*?<\/div>/, `<div class="card-meta num">${esc((r.m.release_date || '').slice(0, 4))}</div><div class="card-why">${esc(recWhy(r))}</div>`);
+async function fillRecs(v) {
+  const el = $('[data-rail="recs"]', v); if (!el) return;
+  try {
+    const list = await getRecommendations();
+    if (!el.isConnected) return;
+    if (!list.length) { el.closest('.section').remove(); return; }
+    el.innerHTML = list.slice(0, 20).map(recCardHTML).join('');
+  } catch { el.closest('.section')?.remove(); }
+}
+async function viewForYou(v) {
+  v.innerHTML = `<div class="view-head"><div><a class="more" href="#decouvrir" style="text-decoration:none;color:var(--muted);font-weight:600;font-size:13px">← Découvrir</a><h1 class="h1" style="margin-top:6px">Recommandé pour toi</h1>
+    <p class="sub">Choisi à partir des films que tu as notés 7 ou plus, de tes coups de cœur et de ta liste À voir. Ce qui ressemble aux films que tu as mal notés passe en dessous. Plus tu notes, plus c'est précis.</p></div></div>${skeletonCards(12)}`;
+  if (!S.key) { v.innerHTML = setupHTML(); return; }
+  try {
+    const list = await getRecommendations();
+    if (S.view !== 'pourtoi') return;
+    const grid = v.querySelector('.grid');
+    grid.outerHTML = list.length ? `<div class="grid">${list.map(recCardHTML).join('')}</div>` : `<div class="empty"><p>Note quelques films dans ton journal (7 ou plus) ou ajoute des films à voir : les recommandations apparaîtront ici.</p></div>`;
+  } catch (e) { v.querySelector('.grid').outerHTML = errorHTML(e); }
 }
 
 /* Listes complètes (tendances, populaires…) */

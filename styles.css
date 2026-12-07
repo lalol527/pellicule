@@ -221,6 +221,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
 .card:hover .poster { transform: translateY(-3px); box-shadow: 0 14px 30px rgba(0,0,0,.35); }
 .card-title { font-weight: 700; font-size: 13.5px; line-height: 1.25; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .card-meta { color: var(--muted); font-size: 12px; margin-top: -4px; display: flex; gap: 6px; align-items: center; }
+.card-why { color: var(--accent); font-size: 11.5px; font-weight: 600; line-height: 1.3; margin-top: 2px; max-height: 2.6em; overflow: hidden; overflow-wrap: anywhere; }
 .badges { position: absolute; top: 6px; left: 6px; right: 6px; display: flex; justify-content: space-between; pointer-events: none; }
 .badge {
   min-width: 24px; height: 24px; padding: 0 6px; border-radius: 6px; display: inline-grid; place-items: center;
