@@ -169,6 +169,8 @@ function snapshot(d) {
     countries: (d.production_countries || []).map((c) => c.iso_3166_1),
     lang: d.original_language || '',
     collection: d.belongs_to_collection ? { id: d.belongs_to_collection.id, name: d.belongs_to_collection.name } : null,
+    votes: d.vote_count || 0,
+    voteAvg: d.vote_average || 0,
   };
 }
 
@@ -314,7 +316,7 @@ async function viewDiscover(v) {
   if (!S.key) { v.innerHTML = setupHTML() + journalTeaser(); return; }
   v.innerHTML = `<div id="heroSlot"><div class="hero skel" style="min-height:340px"></div></div>
     <div class="section"><div class="chips" id="genreChips"></div></div>
-    ${recSeeds().some((x) => x.w > 0) ? railShell('Recommandé pour toi', 'recs', '#pour-toi') : ''}
+    ${seenFilms().length + wlFilms().length ? railShell('Recommandé pour toi', 'recs', '#pour-toi') : ''}
     ${wlFilms().length ? railShell('Dans ta liste à voir', 'wl', '#avoir') : ''}
     ${railShell('Tendances de la semaine', 'trending', '#liste-tendances')}
     ${railShell(S.prefs.region === 'US' ? 'En salle aux États-Unis' : 'En salle en France', 'now', '#liste-en-salle')}
@@ -363,90 +365,135 @@ function journalTeaser() {
 }
 
 /* ================= Recommandé pour toi ================= */
-// Mélange les recommandations TMDB de tes films préférés et de ta liste À voir, pondérées par tes notes.
-// Les films mal notés comptent « contre » : ce qui leur ressemble descend dans la liste.
-let recCache = null;
-function recSeeds() {
-  const seen = seenFilms();
-  const pos = [], neg = [];
-  const recent = [...seen].sort((a, b) => lastView(b).localeCompare(lastView(a)) || (b.seenAt || 0) - (a.seenAt || 0));
-  recent.forEach((f, i) => {
-    const n = noteOf(f);
-    const fresh = i < 15 ? 0.5 : 0; // un petit plus pour ce que tu as vu récemment
-    if (n >= 7) pos.push({ f, w: n - 6 + (f.fav ? 2 : 0) + fresh, why: 'liked' });
-    else if (!n && f.fav) pos.push({ f, w: 3, why: 'liked' });
-    else if (n && n <= 4.5) neg.push({ f, w: -(5.5 - n), why: 'disliked' });
-  });
-  pos.sort((a, b) => b.w - a.w);
-  // Un seul film par saga comme point de départ, sinon une saga écrase tout le reste.
-  const oneSaga = (arr, n) => { const used = new Set(), out = []; for (const x of arr) { const c = x.f.collection?.id; if (c && used.has(c)) continue; if (c) used.add(c); out.push(x); if (out.length >= n) break; } return out; };
-  const wl = oneSaga(wlFilms().sort((a, b) => (b.watchlistAt || 0) - (a.watchlistAt || 0)).map((f) => ({ f, w: 1.5, why: 'wl' })), 4);
-  return [...oneSaga(pos, 10), ...wl, ...neg.slice(0, 3)];
+// 1) On dresse ton profil à partir du journal : genres que tu notes bien (ou mal), niveau de popularité
+//    des films que tu regardes (gros succès ou films confidentiels), époque, langue.
+// 2) On ramasse des candidats : films populaires et bien notés de tes genres, sorties du moment,
+//    et recommandations TMDB de tes films préférés.
+// 3) Chaque candidat reçoit une note de ressemblance avec ton profil ; les meilleurs sortent, en variant les genres.
+const LANGS = { en: 'anglais', fr: 'français', ja: 'japonais', ko: 'coréen', es: 'espagnol', it: 'italien', de: 'allemand', hi: 'hindi', zh: 'chinois' };
+function wQuantile(pairs, q) { // pairs : [valeur, poids]
+  const a = pairs.filter((p) => p[1] > 0 && Number.isFinite(p[0])).sort((x, y) => x[0] - y[0]);
+  const tot = a.reduce((s, p) => s + p[1], 0); if (!tot) return null;
+  let acc = 0; for (const [v, w] of a) { acc += w; if (acc >= q * tot) return v; } return a[a.length - 1][0];
 }
+function tasteProfile() {
+  const items = [];
+  for (const f of seenFilms()) {
+    const n = noteOf(f);
+    let w = n ? n - 5.5 : 0.8; // 10 → +4,5 ; 7 → +1,5 ; 5 → −0,5 ; 3 → −2,5 ; vu sans note → +0,8
+    if (f.fav) w += 2;
+    items.push({ f, w });
+  }
+  for (const f of wlFilms()) items.push({ f, w: 1.2 });
+  const pos = items.filter((x) => x.w > 0), neg = items.filter((x) => x.w < 0);
+  const P = pos.reduce((s, x) => s + x.w, 0) || 1;
+  const aff = new Map();
+  pos.forEach(({ f, w }) => (f.genres || []).forEach((g) => aff.set(g, (aff.get(g) || 0) + w / P)));
+  neg.forEach(({ f, w }) => (f.genres || []).forEach((g) => aff.set(g, (aff.get(g) || 0) + (0.6 * w) / P)));
+  const lang = new Map();
+  pos.forEach(({ f, w }) => f.lang && lang.set(f.lang, (lang.get(f.lang) || 0) + w / P));
+  const popPairs = pos.filter((x) => x.f.votes > 0).map((x) => [Math.log10(x.f.votes + 1), x.w]);
+  const yearPairs = pos.filter((x) => +x.f.year).map((x) => [+x.f.year, x.w]);
+  return {
+    count: items.length, pos, neg, aff, lang,
+    popMed: wQuantile(popPairs, 0.5) ?? 3.6, popLo: wQuantile(popPairs, 0.15) ?? 3.0, popKnown: popPairs.length,
+    yLo: wQuantile(yearPairs, 0.1) ?? 1995, yMed: wQuantile(yearPairs, 0.5) ?? 2010, yHi: wQuantile(yearPairs, 0.9) ?? 2025,
+    topGenres: [...aff].filter((x) => x[1] > 0).sort((a, b) => b[1] - a[1]),
+  };
+}
+function profileText(pr) {
+  const g = pr.topGenres.slice(0, 4).map(([n, v]) => `${n} <small>${Math.round(v * 100)} %</small>`).join(', ');
+  const pop = pr.popMed >= 3.9 ? 'surtout de gros succès' : pr.popMed >= 3.2 ? 'surtout des films connus' : 'plutôt des films confidentiels';
+  const lg = [...pr.lang].sort((a, b) => b[1] - a[1])[0];
+  return `<b>Tes genres :</b> ${g || '–'}<br><b>Ton style :</b> ${pop}, sortis surtout entre ${pr.yLo} et ${pr.yHi}${lg && lg[1] > 0.5 ? `, en majorité en ${LANGS[lg[0]] || lg[0]}` : ''}`;
+}
+let recCache = null;
 async function getRecommendations() {
-  const seeds = recSeeds();
-  const sig = seeds.map((s) => s.f.id + ':' + s.w).join(',') + '|' + Object.keys(S.data.films).length;
-  if (recCache && recCache.sig === sig) return recCache.list;
-  // Goûts par genre : moyenne de tes notes dans chaque genre, comparée à ta moyenne générale.
-  const rated = seenFilms().filter((f) => noteOf(f));
-  const mean = rated.length ? rated.reduce((s, f) => s + noteOf(f), 0) / rated.length : 6;
-  const gsum = new Map();
-  rated.forEach((f) => (f.genres || []).forEach((g) => { const x = gsum.get(g) || [0, 0]; x[0] += noteOf(f) - mean; x[1]++; gsum.set(g, x); }));
-  let gnames = new Map();
-  try { gnames = new Map((await getGenres()).map((g) => [g.id, g.name])); } catch {}
+  if (films().some(needsMeta)) await backfillCollections();
+  const pr = tasteProfile();
+  const hidden = new Set(S.prefs.recHidden || []);
+  const sig = [...pr.pos, ...pr.neg].map((x) => x.f.id + ':' + x.w).join(',') + '|' + hidden.size;
+  if (recCache && recCache.sig === sig) return recCache;
+  if (!pr.pos.length) return { sig, list: [], pr };
+  const genres = await getGenres();
+  const gid = new Map(genres.map((g) => [g.name, g.id])), gname = new Map(genres.map((g) => [g.id, g.name]));
+  const top = pr.topGenres.filter(([n]) => gid.has(n)).slice(0, 4);
+  const minVotes = Math.round(Math.min(5000, Math.max(300, Math.pow(10, pr.popLo) * 0.7)));
+  const since = `${Math.max(1950, pr.yLo - 3)}-01-01`;
+  const D = (params) => tmdb('/discover/movie', { include_adult: false, 'vote_count.gte': minVotes, 'primary_release_date.gte': since, ...params }, { ttl: 864e5 }).then((r) => r.results || []).catch(() => []);
+  const jobs = [];
+  top.forEach(([n]) => { jobs.push(D({ with_genres: gid.get(n), sort_by: 'popularity.desc' }), D({ with_genres: gid.get(n), sort_by: 'popularity.desc', page: 2 }), D({ with_genres: gid.get(n), sort_by: 'vote_average.desc', 'vote_count.gte': Math.max(minVotes, 2000) })); });
+  if (top.length >= 2) jobs.push(D({ with_genres: `${gid.get(top[0][0])},${gid.get(top[1][0])}`, sort_by: 'popularity.desc' }));
+  jobs.push(tmdb('/trending/movie/week').then((r) => r.results || []).catch(() => []));
+  jobs.push(tmdb('/movie/now_playing', { region: S.prefs.region }).then((r) => r.results || []).catch(() => []));
+  // Recommandations TMDB de tes 6 films préférés : un simple bonus, pas la base du choix.
+  const fav = [...pr.pos].filter((x) => x.f.seen).sort((a, b) => b.w - a.w).slice(0, 6);
+  const recLists = await Promise.all(fav.map((x) => tmdb(`/movie/${x.f.id}/recommendations`, {}, { ttl: 864e5 }).then((r) => [x.f, r.results || []]).catch(() => [x.f, []])));
+  const pools = await Promise.all(jobs);
   const known = new Set(Object.keys(S.data.films).map(Number));
   const cand = new Map();
-  const results = await Promise.all(seeds.map((s) => tmdb(`/movie/${s.f.id}/recommendations`, {}, { ttl: 864e5 }).then((r) => [s, r.results || []]).catch(() => [s, []])));
-  for (const [s, list] of results) {
-    list.forEach((m, pos) => {
-      if (known.has(m.id) || !m.poster_path || m.adult) return;
-      const part = s.w * (1 - pos / 30);
-      const c = cand.get(m.id) || { m, score: 0, best: null, bestPart: 0, hits: 0 };
-      c.score += part;
-      if (part > 0) { c.hits++; if (part > c.bestPart) { c.bestPart = part; c.best = s; } }
-      cand.set(m.id, c);
-    });
+  const add = (m) => { if (!known.has(m.id) && !hidden.has(m.id) && m.poster_path && !m.adult && !cand.has(m.id)) cand.set(m.id, { m, recBy: [] }); };
+  pools.flat().forEach(add);
+  recLists.forEach(([f, list]) => list.forEach((m) => { add(m); cand.get(m.id)?.recBy.push(f); }));
+  const scored = [];
+  for (const c of cand.values()) {
+    const m = c.m, votes = m.vote_count || 0;
+    if (votes < 80) continue;
+    const gs = (m.genre_ids || []).map((id) => gname.get(id)).filter(Boolean);
+    let genre = 0; gs.forEach((g) => { const a = pr.aff.get(g) || 0; genre += a > 0.03 ? a : a - 0.12; });
+    genre = (genre / Math.sqrt(gs.length || 1)) * 6;
+    const lv = Math.log10(votes + 1);
+    let pop = -Math.abs(lv - pr.popMed) * 1.3; if (lv < pr.popLo - 0.3) pop -= 1.5;
+    const y = +(m.release_date || '').slice(0, 4) || pr.yMed;
+    const era = y < pr.yLo - 4 ? -(pr.yLo - 4 - y) / 6 : 0;
+    const lang = ((pr.lang.get(m.original_language) || 0) - 0.3) * 2;
+    const quality = ((m.vote_average || 0) - 6.8) * 0.9;
+    const rec = Math.min(3, c.recBy.length) * 0.7;
+    const score = genre + pop + era + lang + quality + rec;
+    const liked = gs.filter((g) => (pr.aff.get(g) || 0) > 0.08).sort((a, b) => pr.aff.get(b) - pr.aff.get(a));
+    scored.push({ m, score, main: liked[0] || gs[0] || '', src: c.recBy[0]?.id || 0, why: c.recBy.length ? `Proche de ${c.recBy[0].title}` : liked.length ? `Tu aimes : ${liked.slice(0, 2).join(', ')}` : 'Très bien noté' });
   }
-  const ranked = [...cand.values()].filter((c) => c.score > 0 && c.best).map((c) => {
-    const m = c.m;
-    // Bonus si plusieurs de tes films mènent au même, si tes genres préférés y sont, et s'il est bien noté.
-    let g = 0; (m.genre_ids || []).forEach((id) => { const x = gsum.get(gnames.get(id)); if (x && x[1] >= 2) g += x[0] / x[1]; });
-    const quality = m.vote_count > 200 ? (m.vote_average - 6.5) * 0.3 : -0.3;
-    return { m, score: c.score * (1 + 0.25 * (c.hits - 1)) + g * 0.6 + quality, best: c.best };
-  }).sort((a, b) => b.score - a.score);
-  // Variété : chaque nouvelle proposition venant du même film de départ compte un peu moins.
+  scored.sort((a, b) => b.score - a.score);
+  // Variété : chaque nouveau film du même genre principal compte un peu moins.
   const list = [], per = new Map();
-  while (ranked.length && list.length < 60) {
+  while (scored.length && list.length < 60) {
     let bi = 0, bv = -Infinity;
-    ranked.forEach((r, i) => { const v = r.score * Math.pow(0.7, per.get(r.best.f.id) || 0); if (v > bv) { bv = v; bi = i; } });
-    const r = ranked.splice(bi, 1)[0];
-    per.set(r.best.f.id, (per.get(r.best.f.id) || 0) + 1);
-    list.push(r);
+    for (let i = 0; i < Math.min(scored.length, 150); i++) { const r = scored[i]; const v = r.score - 0.45 * (per.get(r.main) || 0) - (r.src ? 0.9 * (per.get('s' + r.src) || 0) : 0); if (v > bv) { bv = v; bi = i; } }
+    const r = scored.splice(bi, 1)[0]; per.set(r.main, (per.get(r.main) || 0) + 1); if (r.src) per.set('s' + r.src, (per.get('s' + r.src) || 0) + 1); list.push(r);
   }
-  recCache = { sig, list };
-  return list;
+  recCache = { sig, list, pr };
+  return recCache;
 }
-const recWhy = (r) => (r.best.why === 'wl' ? `Proche de ${r.best.f.title} (à voir)` : `Tu as aimé ${r.best.f.title}`);
-const recCardHTML = (r) => cardHTML(r.m).replace(/<div class="card-meta num">[\s\S]*?<\/div>/, `<div class="card-meta num">${esc((r.m.release_date || '').slice(0, 4))}</div><div class="card-why">${esc(recWhy(r))}</div>`);
+// Petit bouton « pas pour moi » sur chaque proposition : le film disparaît des recommandations.
+const recCardHTML = (r) => cardHTML(r.m)
+  .replace(/<div class="card-meta num">[\s\S]*?<\/div>/, `<div class="card-meta num">${esc((r.m.release_date || '').slice(0, 4))}${r.m.vote_average ? ` · ★ ${r.m.vote_average.toFixed(1).replace('.', ',')}` : ''}</div><div class="card-why">${esc(r.why)}</div>`)
+  .replace('<div class="badges">', `<button class="rec-x" type="button" data-hiderec="${r.m.id}" aria-label="Pas pour moi" title="Pas pour moi">×</button><div class="badges">`);
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-hiderec]'); if (!b) return;
+  e.preventDefault(); e.stopPropagation();
+  S.prefs.recHidden = [...new Set([...(S.prefs.recHidden || []), +b.dataset.hiderec])].slice(-500); savePrefs();
+  b.closest('.card')?.remove();
+  toast('Retiré des recommandations');
+}, true);
 async function fillRecs(v) {
   const el = $('[data-rail="recs"]', v); if (!el) return;
   try {
-    const list = await getRecommendations();
+    const { list } = await getRecommendations();
     if (!el.isConnected) return;
     if (!list.length) { el.closest('.section').remove(); return; }
     el.innerHTML = list.slice(0, 20).map(recCardHTML).join('');
   } catch { el.closest('.section')?.remove(); }
 }
 async function viewForYou(v) {
-  v.innerHTML = `<div class="view-head"><div><a class="more" href="#decouvrir" style="text-decoration:none;color:var(--muted);font-weight:600;font-size:13px">← Découvrir</a><h1 class="h1" style="margin-top:6px">Recommandé pour toi</h1>
-    <p class="sub">Choisi à partir des films que tu as notés 7 ou plus, de tes coups de cœur et de ta liste À voir. Ce qui ressemble aux films que tu as mal notés passe en dessous. Plus tu notes, plus c'est précis.</p></div></div>${skeletonCards(12)}`;
   if (!S.key) { v.innerHTML = setupHTML(); return; }
+  v.innerHTML = `<div class="view-head"><div><a class="more" href="#decouvrir" style="text-decoration:none;color:var(--muted);font-weight:600;font-size:13px">← Découvrir</a><h1 class="h1" style="margin-top:6px">Recommandé pour toi</h1>
+    <p class="sub" id="recProfile">Analyse de ton journal…</p></div></div>${skeletonCards(12)}`;
   try {
-    const list = await getRecommendations();
+    const { list, pr } = await getRecommendations();
     if (S.view !== 'pourtoi') return;
-    const grid = v.querySelector('.grid');
-    grid.outerHTML = list.length ? `<div class="grid">${list.map(recCardHTML).join('')}</div>` : `<div class="empty"><p>Note quelques films dans ton journal (7 ou plus) ou ajoute des films à voir : les recommandations apparaîtront ici.</p></div>`;
-  } catch (e) { v.querySelector('.grid').outerHTML = errorHTML(e); }
+    $('#recProfile', v).innerHTML = pr.pos.length ? `${profileText(pr)}<br><span class="muted">Touche × sur un film qui ne te dit rien : il disparaît. Plus tu notes de films, plus c'est précis.</span>` : '';
+    v.querySelector('.grid').outerHTML = list.length ? `<div class="grid">${list.map(recCardHTML).join('')}</div>` : `<div class="empty"><p>Note quelques films dans ton journal ou ajoute des films à voir : les recommandations apparaîtront ici.</p></div>`;
+  } catch (e) { const g = v.querySelector('.grid'); if (g) g.outerHTML = errorHTML(e); }
 }
 
 /* Listes complètes (tendances, populaires…) */
@@ -1218,30 +1265,37 @@ function viewJournal(v) {
   draw();
 }
 // Vue « Sagas » du journal : les films vus regroupés par saga, avec les films qui manquent.
-let backfilling = false;
-async function backfillCollections() {
-  // Les films ajoutés avant cette version ne savent pas encore à quelle saga ils appartiennent : on le demande à TMDB, un par un.
-  if (backfilling || !S.key) return;
-  backfilling = true;
-  let changed = 0;
-  try {
-    for (const f of films().filter((x) => !('collection' in x))) {
-      try {
-        const d = await tmdb(`/movie/${f.id}`, {}, { ttl: 864e5 });
-        const m = S.data.films[f.id]; if (!m) continue;
+let backfilling = null;
+const needsMeta = (x) => !('collection' in x) || !('votes' in x);
+function backfillCollections() {
+  // Les films ajoutés avant ces versions ne connaissent ni leur saga ni leur popularité (nombre de votes TMDB) :
+  // on le demande à TMDB, 6 par 6, une seule fois.
+  if (backfilling) return backfilling;
+  if (!S.key) return Promise.resolve(0);
+  backfilling = (async () => {
+    let changed = 0;
+    const todo = films().filter(needsMeta);
+    for (let k = 0; k < todo.length; k += 6) {
+      const res = await Promise.all(todo.slice(k, k + 6).map((f) => tmdb(`/movie/${f.id}`, {}, { ttl: 864e5 }).then((d) => [f.id, d]).catch((e) => [f.id, null, e])));
+      if (res.some((r) => r[2] && (r[2].code === 'offline' || r[2].code === 'badkey'))) break;
+      for (const [id, d] of res) {
+        const m = S.data.films[id]; if (!m || !d) continue;
         m.collection = d.belongs_to_collection ? { id: d.belongs_to_collection.id, name: d.belongs_to_collection.name } : null;
+        m.votes = d.vote_count || 0; m.voteAvg = d.vote_average || 0;
         if (!m.runtime && d.runtime) m.runtime = d.runtime;
+        if (!m.genres?.length && d.genres) m.genres = d.genres.map((g) => g.name);
+        if (!m.lang && d.original_language) m.lang = d.original_language;
         changed++;
-        const p = $('#sagaProgress'); if (p) p.textContent = `Recherche des sagas dans ton journal… ${changed}`;
-      } catch (e) { if (e.code === 'offline' || e.code === 'badkey') break; }
+      }
+      const p = $('#sagaProgress'); if (p) p.textContent = `Analyse de ton journal… ${changed}/${todo.length}`;
     }
-  } finally {
-    backfilling = false;
     if (changed) { save({ local: true }); if (S.view === 'journal' && S.prefs.journalMode === 'sagas' && $('#sheet').hidden) renderView({ view: 'journal' }); }
-  }
+    return changed;
+  })().finally(() => { backfilling = null; });
+  return backfilling;
 }
 function drawSagas(out, list) {
-  const missing = films().filter((x) => !('collection' in x)).length;
+  const missing = films().filter(needsMeta).length;
   if (missing && S.key) backfillCollections();
   const groups = new Map();
   for (const f of list) if (f.collection) {

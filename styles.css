@@ -664,3 +664,15 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
 .toast { background: var(--fg); color: var(--bg); padding: 10px 16px; border-radius: 10px; font-weight: 700; font-size: 14px; box-shadow: var(--shadow); animation: rise .2s ease; pointer-events: auto; display: flex; gap: 12px; align-items: center; }
 .toast.err { background: var(--danger); color: #fff; }
 .toast button { border: 0; background: none; color: inherit; text-decoration: underline; font-weight: 800; padding: 0; }
+
+/* Recommandé pour toi */
+.rec-x {
+  position: absolute; top: 6px; right: 6px; z-index: 2; width: 28px; height: 28px; border-radius: 50%; border: 0;
+  background: rgba(10,10,14,.72); color: #fff; font-size: 17px; line-height: 1; display: grid; place-items: center;
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); opacity: .85;
+}
+.rec-x:hover { background: var(--danger); opacity: 1; }
+#recProfile { line-height: 1.6; }
+#recProfile b { color: var(--fg); }
+#recProfile small { color: var(--accent); font-weight: 700; }
+#recProfile .muted { font-size: 13px; opacity: .8; }
