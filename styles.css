@@ -676,3 +676,4 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
 #recProfile b { color: var(--fg); }
 #recProfile small { color: var(--accent); font-weight: 700; }
 #recProfile .muted { font-size: 13px; opacity: .8; }
+.classics-count { font: 700 13px var(--body); color: var(--accent); letter-spacing: 0; text-transform: none; margin-left: 6px; }

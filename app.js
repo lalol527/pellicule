@@ -201,6 +201,7 @@ function parseHash() {
   if ((m = h.match(/^liste-([a-z-]+)$/))) return { view: 'liste', id: m[1] };
   if (h === 'recherche') return { view: 'recherche' };
   if (h === 'pour-toi') return { view: 'pourtoi' };
+  if (h === 'classiques') return { view: 'classiques' };
   return { view: TABS.includes(h) ? h : 'decouvrir' };
 }
 let lastViewKey = null;
@@ -218,14 +219,14 @@ function route() {
 function renderView(r) {
   lastViewKey = r.view + (r.id || '');
   S.view = r.view;
-  const tab = ['personne', 'genre', 'liste', 'recherche', 'pourtoi', 'motcle'].includes(r.view) ? 'decouvrir' : r.view;
+  const tab = ['personne', 'genre', 'liste', 'recherche', 'pourtoi', 'motcle', 'classiques'].includes(r.view) ? 'decouvrir' : r.view;
   $$('[data-tab]').forEach((a) => (a.dataset.tab === tab ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
   const v = $('#view');
   v.innerHTML = '';
   window.scrollTo(0, 0);
   ({
     decouvrir: viewDiscover, recherche: viewSearch, journal: viewJournal, avoir: viewWatchlist,
-    stats: viewStats, reglages: viewSettings, personne: viewPerson, genre: viewGenre, liste: viewList, motcle: viewKeyword, pourtoi: viewForYou,
+    stats: viewStats, reglages: viewSettings, personne: viewPerson, genre: viewGenre, liste: viewList, motcle: viewKeyword, pourtoi: viewForYou, classiques: viewClassics,
   }[r.view] || viewDiscover)(v, r.id);
 }
 const go = (hash) => { if (location.hash.slice(1) === hash) route(); else location.hash = hash; };
@@ -317,6 +318,7 @@ async function viewDiscover(v) {
   v.innerHTML = `<div id="heroSlot"><div class="hero skel" style="min-height:340px"></div></div>
     <div class="section"><div class="chips" id="genreChips"></div></div>
     ${seenFilms().length + wlFilms().length ? railShell('Recommandé pour toi', 'recs', '#pour-toi') : ''}
+    ${railShell('Les grands classiques', 'classics', '#classiques')}
     ${wlFilms().length ? railShell('Dans ta liste à voir', 'wl', '#avoir') : ''}
     ${railShell('Tendances de la semaine', 'trending', '#liste-tendances')}
     ${railShell(S.prefs.region === 'US' ? 'En salle aux États-Unis' : 'En salle en France', 'now', '#liste-en-salle')}
@@ -325,6 +327,7 @@ async function viewDiscover(v) {
     ${railShell('Bientôt au cinéma', 'upcoming', '#liste-bientot')}`;
   if (wlFilms().length) $('[data-rail="wl"]', v).innerHTML = wlFilms().sort((a, b) => (b.watchlistAt || 0) - (a.watchlistAt || 0)).slice(0, 20).map((f) => cardHTML(f)).join('');
   fillRecs(v);
+  fillClassics(v);
   getGenres().then((g) => {
     const el = $('#genreChips', v); if (!el) return;
     el.innerHTML = g.map((x) => `<a class="chip" href="#genre-${x.id}">${esc(x.name)}</a>`).join('');
@@ -494,6 +497,55 @@ async function viewForYou(v) {
     $('#recProfile', v).innerHTML = pr.pos.length ? `${profileText(pr)}<br><span class="muted">Touche × sur un film qui ne te dit rien : il disparaît. Plus tu notes de films, plus c'est précis.</span>` : '';
     v.querySelector('.grid').outerHTML = list.length ? `<div class="grid">${list.map(recCardHTML).join('')}</div>` : `<div class="empty"><p>Note quelques films dans ton journal ou ajoute des films à voir : les recommandations apparaîtront ici.</p></div>`;
   } catch (e) { const g = v.querySelector('.grid'); if (g) g.outerHTML = errorHTML(e); }
+}
+
+/* ================= Les grands classiques ================= */
+// Les films qui ont marqué l'histoire : énormément vus (nombre de votes TMDB) ET très bien notés,
+// avec une part réservée aux vieux chefs-d'œuvre pour couvrir toutes les époques.
+async function getClassics() {
+  const D = (p) => tmdb('/discover/movie', { include_adult: false, sort_by: 'vote_count.desc', ...p }, { ttl: 7 * 864e5 }).then((r) => r.results || []).catch(() => []);
+  const pools = await Promise.all([
+    D({ 'vote_average.gte': 7.6, 'vote_count.gte': 8000, 'primary_release_date.lte': '2016-12-31' }),
+    D({ 'vote_average.gte': 7.6, 'vote_count.gte': 8000, 'primary_release_date.lte': '2016-12-31', page: 2 }),
+    D({ 'vote_average.gte': 7.6, 'vote_count.gte': 8000, 'primary_release_date.lte': '2016-12-31', page: 3 }),
+    D({ 'vote_average.gte': 7.8, 'vote_count.gte': 2500, 'primary_release_date.lte': '1989-12-31' }),
+    D({ 'vote_average.gte': 7.8, 'vote_count.gte': 2500, 'primary_release_date.lte': '1989-12-31', page: 2 }),
+  ]);
+  const seenIds = new Set(), list = [];
+  for (const m of pools.flat()) if (m.poster_path && !seenIds.has(m.id)) { seenIds.add(m.id); list.push(m); }
+  // Notoriété (votes) et qualité (note) comptent autant l'une que l'autre.
+  const score = (m) => Math.log10(m.vote_count + 1) * 1.6 + m.vote_average;
+  return list.sort((a, b) => score(b) - score(a)).slice(0, 80);
+}
+const classicCard = (m) => cardHTML(m).replace(/<div class="card-meta num">[\s\S]*?<\/div>/, `<div class="card-meta num">${esc((m.release_date || '').slice(0, 4))} · ★ ${(m.vote_average || 0).toFixed(1).replace('.', ',')}</div>`);
+async function fillClassics(v) {
+  const el = $('[data-rail="classics"]', v); if (!el) return;
+  const list = await getClassics();
+  if (!el.isConnected) return;
+  if (!list.length) { el.closest('.section').remove(); return; }
+  // Dans la ligne : d'abord ceux que tu n'as pas encore vus.
+  const seen = (m) => !!S.data.films[m.id]?.seen;
+  const n = list.filter(seen).length;
+  const head = el.closest('.section').querySelector('.h2');
+  if (head && n) head.insertAdjacentHTML('beforeend', ` <small class="num classics-count">${n}/${list.length} vus</small>`);
+  el.innerHTML = [...list.filter((m) => !seen(m)), ...list.filter(seen)].slice(0, 20).map(classicCard).join('');
+}
+async function viewClassics(v) {
+  if (!S.key) { v.innerHTML = setupHTML(); return; }
+  v.innerHTML = `<div class="view-head"><div><a class="more" href="#decouvrir" style="text-decoration:none;color:var(--muted);font-weight:600;font-size:13px">← Découvrir</a><h1 class="h1" style="margin-top:6px">Les grands classiques</h1>
+    <p class="sub" id="clSub">Les films qui ont marqué l'histoire du cinéma : vus par des millions de gens et parmi les mieux notés.</p></div>
+    <div class="seg" role="group" aria-label="Afficher"><button type="button" data-cl="all" aria-pressed="true">Tous</button><button type="button" data-cl="todo" aria-pressed="false">Pas encore vus</button></div></div>${skeletonCards(12)}`;
+  const list = await getClassics();
+  if (S.view !== 'classiques') return;
+  const n = list.filter((m) => S.data.films[m.id]?.seen).length;
+  $('#clSub', v).insertAdjacentHTML('beforeend', ` <b class="num" style="color:var(--accent)">Tu en as vu ${n} sur ${list.length}.</b>`);
+  const draw = (mode) => {
+    const l = mode === 'todo' ? list.filter((m) => !S.data.films[m.id]?.seen) : list;
+    const g = v.querySelector('.grid, .empty');
+    g.outerHTML = l.length ? `<div class="grid">${l.map((m, i) => classicCard(m).replace('<div class="card-title">', `<div class="card-title"><span class="num" style="color:var(--muted)">${list.indexOf(m) + 1}.</span> `)).join('')}</div>` : '<div class="empty"><p>Tu les as tous vus. Respect.</p></div>';
+  };
+  $$('[data-cl]', v).forEach((b) => (b.onclick = () => { $$('[data-cl]', v).forEach((x) => x.setAttribute('aria-pressed', x === b)); draw(b.dataset.cl); }));
+  draw('all');
 }
 
 /* Listes complètes (tendances, populaires…) */
