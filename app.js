@@ -317,15 +317,13 @@ async function viewDiscover(v) {
   if (!S.key) { v.innerHTML = setupHTML() + journalTeaser(); return; }
   v.innerHTML = `<div id="heroSlot"><div class="hero skel" style="min-height:340px"></div></div>
     <div class="section"><div class="chips" id="genreChips"></div></div>
-    ${seenFilms().length + wlFilms().length ? railShell('Recommandé pour toi', 'recs', '#pour-toi') : ''}
-    ${railShell('Les grands classiques', 'classics', '#classiques')}
-    ${wlFilms().length ? railShell('Dans ta liste à voir', 'wl', '#avoir') : ''}
     ${railShell('Tendances de la semaine', 'trending', '#liste-tendances')}
     ${railShell(S.prefs.region === 'US' ? 'En salle aux États-Unis' : 'En salle en France', 'now', '#liste-en-salle')}
+    ${seenFilms().length + wlFilms().length ? railShell('Recommandé pour toi', 'recs', '#pour-toi') : ''}
+    ${railShell('Les grands classiques', 'classics', '#classiques')}
     ${railShell('Les plus populaires', 'popular', '#liste-populaires')}
     ${railShell('Les mieux notés de tous les temps', 'top', '#liste-mieux-notes')}
     ${railShell('Bientôt au cinéma', 'upcoming', '#liste-bientot')}`;
-  if (wlFilms().length) $('[data-rail="wl"]', v).innerHTML = wlFilms().sort((a, b) => (b.watchlistAt || 0) - (a.watchlistAt || 0)).slice(0, 20).map((f) => cardHTML(f)).join('');
   fillRecs(v);
   fillClassics(v);
   getGenres().then((g) => {
@@ -349,7 +347,7 @@ async function viewDiscover(v) {
       <img class="bd" src="${img(m.backdrop_path, 'w1280')}" alt="">
       <div class="hero-in"><span class="eyebrow">Le film de la semaine</span>
         <h2>${esc(m.title)}</h2>
-        <div class="meta num">${esc((m.release_date || '').slice(0, 4))} · ★ ${m.vote_average?.toFixed(1).replace('.', ',')} sur TMDB</div>
+        <div class="meta num">${esc((m.release_date || '').slice(0, 4))}${m.vote_count ? ` · ★ ${m.vote_average.toFixed(1).replace('.', ',')} sur TMDB` : ' · bientôt en salle'}</div>
         <p>${esc(m.overview)}</p>
         <span class="btn">Voir la fiche</span></div></a>`;
   }).catch((e) => { const s = $('#heroSlot', v); if (s) s.innerHTML = errorHTML(e); });
